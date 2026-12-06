@@ -6,9 +6,11 @@ import asyncio
 from collections.abc import AsyncGenerator
 from typing import TypeVar
 
+from batchit._sync import _is_finite_number, _is_integer
+
 T = TypeVar("T")
 
-#: Put this sentinel into a queue to signal end of stream to :func:`drain_queue`.
+#: Put a value equal to this sentinel into a queue to signal end of stream.
 STOP: object = object()
 
 
@@ -19,46 +21,19 @@ async def drain_queue(
     timeout: float | None = None,
     sentinel: object = STOP,
 ) -> AsyncGenerator[list[T], None]:
-    """Drain an :class:`asyncio.Queue` into batches, flushing on size or timeout.
+    """Drain an asyncio.Queue into batches with size/timeout flushing.
 
-    Unlike :func:`async_batcher`, this reads directly from a :class:`~asyncio.Queue`
-    rather than wrapping an async iterable — useful when producers push to a queue
-    you do not control.
-
-    Put *sentinel* (default: :data:`STOP`) into the queue to signal end of stream.
-    The sentinel is consumed but never included in a batch.
-
-    Args:
-        queue: The queue to drain.
-        size: Maximum number of items per batch.
-        timeout: Maximum seconds to wait for the next item before flushing.
-        sentinel: Object that signals end of stream.  Default: :data:`STOP`.
-
-    Yields:
-        Non-empty ``list[T]`` batches.
-
-    Raises:
-        ValueError: If neither *size* nor *timeout* is provided.
-
-    Examples:
-        >>> import asyncio
-        >>> from batchit import drain_queue, STOP
-        >>>
-        >>> async def run():
-        ...     q = asyncio.Queue()
-        ...     for i in range(5):
-        ...         await q.put(i)
-        ...     await q.put(STOP)
-        ...     return [b async for b in drain_queue(q, size=2)]
-        >>> asyncio.run(run())
-        [[0, 1], [2, 3], [4]]
+    The sentinel is detected using equality. The sentinel is consumed but
+    never included in a batch.
     """
     if size is None and timeout is None:
         raise ValueError("At least one of 'size' or 'timeout' must be provided.")
-    if size is not None and size < 1:
+    if size is not None and (not _is_integer(size) or size < 1):
         raise ValueError("'size' must be a positive integer.")
-    if timeout is not None and timeout <= 0:
-        raise ValueError("'timeout' must be a positive number.")
+    if timeout is not None and (
+        not _is_finite_number(timeout) or timeout <= 0
+    ):
+        raise ValueError("'timeout' must be a finite positive number.")
 
     buf: list[T] = []
     batch_deadline: float | None = None
@@ -85,7 +60,7 @@ async def drain_queue(
             batch_deadline = None
             continue
 
-        if item is sentinel:
+        if item == sentinel:
             if buf:
                 yield buf
             break

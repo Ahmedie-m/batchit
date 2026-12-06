@@ -6,15 +6,15 @@ import asyncio
 from collections.abc import AsyncGenerator, AsyncIterable, Callable
 from typing import TypeVar
 
-from batchit._sync import BatchResult, _validate
+from batchit._sync import BatchResult, _is_integer, _item_weight, _validate
 
 T = TypeVar("T")
 
-_DONE = object()  # sentinel: source exhausted normally
+_DONE = object()
 
 
 class _Error:
-    """Wraps an exception raised by the source so the consumer can re-raise it."""
+    """Wrap an exception raised by the source so the consumer can re-raise it."""
 
     __slots__ = ("exc",)
 
@@ -48,6 +48,7 @@ async def _async_batcher_impl(
     current_weight = 0.0
     batch_deadline: float | None = None
     batch_start: float | None = None
+    timeout_elapsed = False
     loop = asyncio.get_running_loop()
 
     try:
@@ -61,10 +62,14 @@ async def _async_batcher_impl(
                         buf = []
                         current_weight = 0.0
                         batch_start = None
+                        timeout_elapsed = False
+                    else:
+                        # Keep the deadline elapsed. Flush as soon as min_size is met.
+                        timeout_elapsed = True
                     batch_deadline = None
                     continue
             else:
-                wait = timeout
+                wait = None if timeout_elapsed else timeout
 
             try:
                 item = await asyncio.wait_for(queue.get(), timeout=wait)
@@ -75,45 +80,60 @@ async def _async_batcher_impl(
                     buf = []
                     current_weight = 0.0
                     batch_start = None
+                    timeout_elapsed = False
+                elif buf:
+                    timeout_elapsed = True
                 batch_deadline = None
                 continue
 
             if item is _DONE:
                 if buf:
-                    age = loop.time() - batch_start  # type: ignore[operator]
-                    yield buf, "final", age
+                    yield buf, "final", loop.time() - batch_start  # type: ignore[operator]
                 break
 
             if isinstance(item, _Error):
+                if buf:
+                    yield buf, "final", loop.time() - batch_start  # type: ignore[operator]
                 raise item.exc
 
-            # Weight check BEFORE appending — guarantees batches never exceed max_weight.
-            if max_weight is not None and weight is not None and buf:
-                if current_weight + weight(item) > max_weight:  # type: ignore[arg-type]
+            try:
+                item_weight = _item_weight(weight, item) if weight is not None else 0.0
+            except Exception:
+                # Preserve previously buffered items if weight calculation fails.
+                if buf:
+                    yield buf, "final", loop.time() - batch_start  # type: ignore[operator]
+                raise
+
+            # Check before appending, so a batch cannot exceed the budget.
+            if max_weight is not None and buf:
+                if current_weight + item_weight > max_weight:
                     age = loop.time() - batch_start  # type: ignore[operator]
                     yield buf, "weight", age
                     buf = []
                     current_weight = 0.0
                     batch_start = None
                     batch_deadline = None
-
-            if not buf and timeout is not None:
-                batch_deadline = loop.time() + timeout
+                    timeout_elapsed = False
 
             if not buf:
                 batch_start = loop.time()
+                if timeout is not None:
+                    batch_deadline = batch_start + timeout
 
             buf.append(item)  # type: ignore[arg-type]
-            if weight is not None:
-                current_weight += weight(item)  # type: ignore[arg-type]
+            current_weight += item_weight
 
-            if size is not None and len(buf) >= size:
+            size_full = size is not None and len(buf) >= size
+            timed_out = timeout_elapsed and len(buf) >= min_size
+            if size_full or timed_out:
                 age = loop.time() - batch_start  # type: ignore[operator]
-                yield buf, "size", age
+                reason = "size" if size_full else "timeout"
+                yield buf, reason, age
                 buf = []
                 current_weight = 0.0
                 batch_start = None
                 batch_deadline = None
+                timeout_elapsed = False
 
     finally:
         task.cancel()
@@ -133,47 +153,27 @@ async def async_batcher(
     min_size: int = 0,
     maxsize: int = 0,
 ) -> AsyncGenerator[list[T], None]:
-    """Batch items from *aiterable*, flushing when *size*, *max_weight*, or *timeout* is reached.
+    """Batch an async iterable by count, elapsed time, and/or cumulative weight.
 
-    Spawns a background task to drain the source into an internal queue.
-    Uses ``asyncio.wait_for`` so timeouts fire even when the source stalls.
+    A background producer feeds an internal queue. Timeouts fire independently
+    of source delivery; maxsize=0 is unbounded and positive values apply
+    backpressure.
 
-    The weight check runs **before** appending each item, so batches never exceed
-    *max_weight* (except for a single item that is heavier than *max_weight* on its own).
+    min_size gates timeout flushes only. If the deadline expires before the
+    minimum is reached, the batch flushes as soon as a later item brings it to
+    min_size. Size and weight flushes are never gated by min_size.
 
-    At least one of *size*, *timeout*, or *max_weight* must be provided.
-
-    Args:
-        aiterable: Any async iterable to batch.
-        size: Maximum number of items per batch.
-        timeout: Maximum seconds to accumulate a batch (measured from first item).
-        max_weight: Maximum total weight per batch.  Must be provided with *weight*.
-        weight: Callable returning the weight of a single item.  Required with *max_weight*.
-        min_size: Minimum batch size before a timeout flush fires.
-        maxsize: Internal queue cap for backpressure.  ``0`` = unbounded.
-
-    Yields:
-        Non-empty ``list`` of items.
-
-    Raises:
-        ValueError: If none of *size*, *timeout*, *max_weight* are provided, or if
-            *max_weight* and *weight* are not provided together.
-        Exception: Any exception raised by the source is re-raised by the consumer.
-
-    Examples:
-        >>> import asyncio
-        >>> async def run():
-        ...     async def source():
-        ...         for i in range(7):
-        ...             yield i
-        ...     return [b async for b in async_batcher(source(), size=3)]
-        >>> asyncio.run(run())
-        [[0, 1, 2], [3, 4, 5], [6]]
+    If the source or weight callback raises, previously buffered items are
+    yielded as a final batch before the original exception is re-raised. The
+    item whose weight callback failed is not included. Explicitly close the
+    async generator with await batches.aclose() when stopping iteration early.
+    Weight callbacks run once per item and must return finite, non-negative
+    numbers. An individually overweight item is emitted alone.
     """
     _validate(size, timeout, max_weight, weight, min_size)
-    if maxsize < 0:
+    if not _is_integer(maxsize) or maxsize < 0:
         raise ValueError("'maxsize' must be a non-negative integer.")
-    async for batch, _reason, _age in _async_batcher_impl(
+    batches = _async_batcher_impl(
         aiterable,
         size=size,
         timeout=timeout,
@@ -181,8 +181,12 @@ async def async_batcher(
         weight=weight,
         min_size=min_size,
         maxsize=maxsize,
-    ):
-        yield batch
+    )
+    try:
+        async for batch, _reason, _age in batches:
+            yield batch
+    finally:
+        await batches.aclose()
 
 
 async def async_batcher_with_meta(
@@ -195,24 +199,11 @@ async def async_batcher_with_meta(
     min_size: int = 0,
     maxsize: int = 0,
 ) -> AsyncGenerator[BatchResult[T], None]:
-    """Like :func:`async_batcher` but yields :class:`BatchResult` objects with flush metadata.
-
-    Args:
-        aiterable: Any async iterable to batch.
-        size: Maximum number of items per batch.
-        timeout: Maximum seconds to accumulate a batch.
-        max_weight: Maximum total weight per batch.  Must be provided with *weight*.
-        weight: Callable returning the weight of a single item.  Required with *max_weight*.
-        min_size: Minimum batch size before a timeout flush fires.
-        maxsize: Internal queue cap for backpressure.  ``0`` = unbounded.
-
-    Yields:
-        :class:`BatchResult` instances.
-    """
+    """Like async_batcher but yields BatchResult metadata."""
     _validate(size, timeout, max_weight, weight, min_size)
-    if maxsize < 0:
+    if type(maxsize) is not int or maxsize < 0:
         raise ValueError("'maxsize' must be a non-negative integer.")
-    async for batch, reason, age in _async_batcher_impl(
+    batches = _async_batcher_impl(
         aiterable,
         size=size,
         timeout=timeout,
@@ -220,5 +211,9 @@ async def async_batcher_with_meta(
         weight=weight,
         min_size=min_size,
         maxsize=maxsize,
-    ):
-        yield BatchResult(items=batch, reason=reason, count=len(batch), age=age)  # type: ignore[arg-type]
+    )
+    try:
+        async for batch, reason, age in batches:
+            yield BatchResult(items=batch, reason=reason, count=len(batch), age=age)
+    finally:
+        await batches.aclose()

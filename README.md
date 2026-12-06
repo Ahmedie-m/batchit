@@ -20,7 +20,7 @@ for batch in batcher(source, size=100, timeout=5.0):
 async for batch in async_batcher(source, size=100, timeout=5.0):
     await db.bulk_insert(batch)
 
-# Weighted — flush when cumulative token count exceeds 4096
+# Weighted — flush before adding an item that would exceed 4096
 for batch in batcher(prompts, max_weight=4096, weight=count_tokens):
     llm.generate(batch)
 
@@ -77,9 +77,9 @@ You could — it's not a lot of code. But here's what you'd need to get right:
 - **Queue draining** for producer/consumer patterns with `asyncio.Queue`
 - **Flush metadata** (`reason`, `age`, `count`) for observability and adaptive logic
 - **Backpressure** support via bounded internal queue
-- **Exception propagation** from the source through to the consumer
+- **Source failure handling** that flushes buffered items before propagating the exception
 - **PEP 561 typing** so your IDE and type checker understand the API
-- **Tested** across Python 3.10–3.13
+- **Tested** across Python 3.10–3.15
 
 `pip install batchit` and move on.
 
@@ -106,7 +106,7 @@ window** and often a **weight limit**. Every team writes this boilerplate. `batc
 pip install batchit
 ```
 
-No runtime dependencies. Python 3.10–3.13. Fully typed (PEP 561).
+No runtime dependencies. Python 3.10–3.15. Fully typed (PEP 561).
 Works with generators, Kafka consumers, database cursors, file readers, async queues, and any other iterable.
 
 ---
@@ -168,6 +168,19 @@ async for batch in async_batcher(prompt_stream(), max_weight=4096, weight=count_
     await llm.generate_batch(batch)
 ```
 
+If you stop consuming early, explicitly close a retained async generator so its
+producer task is cancelled promptly:
+
+```python
+batches = async_batcher(async_source, size=100)
+try:
+    async for batch in batches:
+        if should_stop(batch):
+            break
+finally:
+    await batches.aclose()
+```
+
 ### Async with metadata — `async_batcher_with_meta`
 
 ```python
@@ -177,6 +190,8 @@ async for result in async_batcher_with_meta(source, size=100, timeout=5.0):
     metrics.record(result.reason, result.count, result.age)
     await process(result.items)
 ```
+
+The end-of-stream sentinel is detected using equality, so a value equal to the configured sentinel also terminates the stream.
 
 ### Queue draining — `drain_queue`
 
@@ -190,8 +205,10 @@ queue: asyncio.Queue[str] = asyncio.Queue()
 async for batch in drain_queue(queue, size=50, timeout=2.0):
     await sink.write(batch)
 
-# Custom sentinel
-async for batch in drain_queue(queue, size=50, sentinel="<<END>>"):
+# Custom sentinel: enqueue the same object passed to drain_queue
+END = object()
+await queue.put(END)
+async for batch in drain_queue(queue, size=50, sentinel=END):
     await sink.write(batch)
 ```
 
@@ -219,15 +236,28 @@ The two variants behave differently under a slow or stalled source:
 | **Stalled source** | Waits until the next item arrives, then flushes | Flushes after *T* seconds even with no new items |
 | **Triggering item** | Included in the flushing batch | Starts the next batch |
 | **Threading** | None — single-threaded safe | asyncio event loop only |
-| **Source exception** | Propagates immediately | Propagates to consumer |
+| **Source exception** | Buffered items are yielded, then exception propagates | Buffered items are yielded, then exception propagates |
 
 **Rule of thumb:** use `batcher` for sync iterables where the source drives timing. Use `async_batcher` when you need the timeout to fire independently of item delivery.
+
+### Minimum batch size
+
+`min_size` gates timeout flushes only; size- and weight-triggered flushes are unaffected.
+For async sources, if the timeout expires before `min_size` items have arrived, the
+batch flushes immediately when a later item brings it to `min_size`. If the source
+ends first, the remaining items are yielded as the final batch.
+
+Weight callbacks are evaluated exactly once per item and must return finite,
+non-negative numeric values. An individually overweight item is emitted alone.
+If a weight callback raises or returns an invalid value, any previously buffered
+items are yielded as a final batch before the error is propagated; the item that
+caused the callback failure is not included.
 
 ---
 
 ## API
 
-### `batcher(iterable, *, size=None, timeout=None, max_weight=None, weight=..., min_size=0)`
+### `batcher(iterable, *, size=None, timeout=None, max_weight=None, weight=None, min_size=0)`
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
@@ -235,16 +265,16 @@ The two variants behave differently under a slow or stalled source:
 | `size` | `int \| None` | Max items per batch |
 | `timeout` | `float \| None` | Max seconds per batch, measured from the first item |
 | `max_weight` | `float \| None` | Max total weight per batch |
-| `weight` | `Callable[[T], float]` | Weight function for each item. Default: `1.0` per item |
+| `weight` | `Callable[[T], float] \| None` | Weight function; requires `max_weight`. Evaluated once per item; must return a finite, non-negative number |
 | `min_size` | `int` | Minimum items before a timeout flush fires. Default: `0` |
 
 Yields `list[T]`. At least one of `size`, `timeout`, or `max_weight` must be provided.
 
-### `batcher_with_meta(iterable, *, size=None, timeout=None, max_weight=None, weight=..., min_size=0)`
+### `batcher_with_meta(iterable, *, size=None, timeout=None, max_weight=None, weight=None, min_size=0)`
 
 Same parameters as `batcher`. Yields `BatchResult[T]` with `.items`, `.reason`, `.count`, `.age`.
 
-### `async_batcher(aiterable, *, size=None, timeout=None, max_weight=None, weight=..., min_size=0, maxsize=0)`
+### `async_batcher(aiterable, *, size=None, timeout=None, max_weight=None, weight=None, min_size=0, maxsize=0)`
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
@@ -252,13 +282,13 @@ Same parameters as `batcher`. Yields `BatchResult[T]` with `.items`, `.reason`, 
 | `size` | `int \| None` | Max items per batch |
 | `timeout` | `float \| None` | Max seconds per batch, measured from the first item |
 | `max_weight` | `float \| None` | Max total weight per batch |
-| `weight` | `Callable[[T], float]` | Weight function for each item. Default: `1.0` per item |
+| `weight` | `Callable[[T], float] \| None` | Weight function; requires `max_weight`. Evaluated once per item; must return a finite, non-negative number |
 | `min_size` | `int` | Minimum items before a timeout flush fires. Default: `0` |
 | `maxsize` | `int` | Internal queue cap for backpressure. `0` = unbounded |
 
 Yields `list[T]` asynchronously.
 
-### `async_batcher_with_meta(aiterable, *, size=None, timeout=None, max_weight=None, weight=..., min_size=0, maxsize=0)`
+### `async_batcher_with_meta(aiterable, *, size=None, timeout=None, max_weight=None, weight=None, min_size=0, maxsize=0)`
 
 Same parameters as `async_batcher`. Yields `BatchResult[T]` asynchronously.
 
@@ -269,7 +299,7 @@ Same parameters as `async_batcher`. Yields `BatchResult[T]` asynchronously.
 | `queue` | `asyncio.Queue[T]` | Queue to drain |
 | `size` | `int \| None` | Max items per batch |
 | `timeout` | `float \| None` | Max seconds to wait for the next item before flushing |
-| `sentinel` | `object` | Value that signals end of stream. Default: `STOP` |
+| `sentinel` | `object` | End-of-stream value, detected by equality. Default: `STOP` |
 
 Yields `list[T]` asynchronously. At least one of `size` or `timeout` must be provided.
 
@@ -383,7 +413,7 @@ The test suite is organised by use case:
 |---|---|
 | `tests/test_sync.py` | Core sync batcher behaviour |
 | `tests/test_async.py` | Core async batcher behaviour |
-| `tests/test_weighted.py` | Weighted batching (`max_weight`, `min_size`) — sync and async |
+| `tests/test_weight.py` | Weighted batching (`max_weight`, `min_size`) — sync and async |
 | `tests/test_drain_queue.py` | Queue draining (`drain_queue`, `STOP`) |
 | `tests/test_kafka.py` | Kafka consumer patterns (sync + async) |
 | `tests/test_db.py` | Database cursor and file iterator patterns |

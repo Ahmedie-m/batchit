@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.4.1] - Unreleased
+
+### Fixed
+- Evaluate each item's weight exactly once and reject negative, non-finite, or non-numeric weight results.
+- Preserve buffered items as a final batch before re-raising synchronous or asynchronous source exceptions.
+- Keep async timeout deadlines effective when min_size delays a timeout flush; flush as soon as the minimum is reached.
+- Reject invalid fractional, boolean, and non-finite size/timeout/weight limits.
+- Preserve equality-based custom sentinel matching in `drain_queue`.
+- Accept non-boolean integer subclasses for count and queue limits.
+- Preserve buffered items before propagating weight callback failures.
+
+### Compatibility
+- Add Python 3.14 and 3.15 to the CI matrix and package classifiers; retain Python 3.10 compatibility.
+
+### Tests
+- Expand the test matrix to Python 3.10–3.15.
+- Add regressions for weight callback invocation and failure, invalid limits, timeout/minimum-size interaction, source failure flushing (including metadata), sentinel equality, integer subclasses, and async generator cleanup.
+
 All notable changes to this project will be documented here.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).

@@ -1,10 +1,12 @@
 """Tests for batchit.async_batcher (asynchronous)."""
 
 import asyncio
+import math
+from enum import IntEnum
 
 import pytest
 
-from batchit import async_batcher
+from batchit import async_batcher, async_batcher_with_meta
 
 
 # ---------------------------------------------------------------------------
@@ -156,15 +158,92 @@ async def test_multiple_consecutive_timeout_flushes():
 
 
 @pytest.mark.asyncio
-async def test_source_exception_propagates():
-    """An exception raised by the async source propagates out of async_batcher."""
+async def test_source_exception_flushes_buffer_before_propagating():
+    """Buffered items are delivered before the source exception is re-raised."""
     async def broken_gen():
         yield 1
         yield 2
         raise RuntimeError("async source failed")
 
+    batches = async_batcher(broken_gen(), size=10)
+    assert await anext(batches) == [1, 2]
     with pytest.raises(RuntimeError, match="async source failed"):
-        await collect(async_batcher(broken_gen(), size=10))
+        await anext(batches)
+
+
+@pytest.mark.asyncio
+async def test_min_size_flushes_after_timeout_deadline():
+    """An expired timeout flushes as soon as min_size is subsequently reached."""
+    async def source():
+        yield 1
+        await asyncio.sleep(0.08)
+        yield 2
+        yield 3
+
+    result = await collect(
+        async_batcher(source(), size=10, timeout=0.02, min_size=2)
+    )
+    assert result == [[1, 2], [3]]
+
+
+@pytest.mark.asyncio
+async def test_closing_generator_cancels_source_task():
+    """Closing the public async generator closes its source promptly."""
+    source_closed = asyncio.Event()
+
+    async def source():
+        try:
+            while True:
+                await asyncio.sleep(0.01)
+                yield 1
+        finally:
+            source_closed.set()
+
+    batches = async_batcher(source(), size=1, maxsize=1)
+    assert await anext(batches) == [1]
+    await batches.aclose()
+    assert source_closed.is_set()
+
+
+@pytest.mark.asyncio
+async def test_closing_metadata_generator_cancels_source_task():
+    """The metadata wrapper also closes its internal producer."""
+    source_closed = asyncio.Event()
+
+    async def source():
+        try:
+            while True:
+                await asyncio.sleep(0.01)
+                yield 1
+        finally:
+            source_closed.set()
+
+    batches = async_batcher_with_meta(source(), size=1, maxsize=1)
+    result = await anext(batches)
+    assert result.items == [1]
+    await batches.aclose()
+    assert source_closed.is_set()
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"size": 1.5},
+        {"size": True},
+        {"size": 1, "min_size": 1.5},
+        {"size": 1, "min_size": True},
+        {"size": 1, "timeout": math.inf},
+        {"size": 1, "timeout": math.nan},
+        {"size": 1, "timeout": 10**1000},
+        {"size": 1, "maxsize": 1.5},
+        {"size": 1, "maxsize": True},
+    ],
+)
+@pytest.mark.asyncio
+async def test_rejects_invalid_limit_values(kwargs):
+    with pytest.raises(ValueError):
+        async for _ in async_batcher(agen([1]), **kwargs):
+            pass
 
 
 @pytest.mark.asyncio
@@ -211,3 +290,37 @@ async def test_cancellation_does_not_hang():
                 break
 
     await asyncio.wait_for(consume_two(), timeout=2.0)
+
+
+
+@pytest.mark.asyncio
+async def test_integer_subclasses_are_accepted_for_async_limits():
+    class BatchLimit(IntEnum):
+        TWO = 2
+        ONE = 1
+
+    batches = await collect(
+        async_batcher(
+            agen(range(3)),
+            size=BatchLimit.TWO,
+            min_size=BatchLimit.ONE,
+            maxsize=BatchLimit.ONE,
+        )
+    )
+    assert batches == [[0, 1], [2]]
+
+
+@pytest.mark.asyncio
+async def test_metadata_source_exception_flushes_buffer_before_propagating():
+    async def broken_gen():
+        yield 1
+        yield 2
+        raise RuntimeError("async source failed")
+
+    batches = async_batcher_with_meta(broken_gen(), size=10)
+    result = await anext(batches)
+    assert result.items == [1, 2]
+    assert result.reason == "final"
+    assert result.count == 2
+    with pytest.raises(RuntimeError, match="async source failed"):
+        await anext(batches)

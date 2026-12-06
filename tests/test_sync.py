@@ -1,10 +1,12 @@
 """Tests for batchit.batcher (synchronous)."""
 
+import math
 import time
+from enum import IntEnum
 
 import pytest
 
-from batchit import batcher
+from batchit import batcher, batcher_with_meta
 
 
 # ---------------------------------------------------------------------------
@@ -142,12 +144,57 @@ def test_multiple_consecutive_timeout_flushes():
     assert len(result) >= 3
 
 
-def test_source_exception_propagates():
-    """An exception raised by the source iterator propagates out of batcher."""
+def test_source_exception_flushes_buffer_before_propagating():
+    """Buffered items are delivered before the source exception is re-raised."""
     def broken_gen():
         yield 1
         yield 2
         raise RuntimeError("source failed")
 
+    batches = batcher(broken_gen(), size=10)
+    assert next(batches) == [1, 2]
     with pytest.raises(RuntimeError, match="source failed"):
-        list(batcher(broken_gen(), size=10))
+        next(batches)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"size": 1.5},
+        {"size": True},
+        {"size": 1, "min_size": 1.5},
+        {"size": 1, "min_size": True},
+        {"size": 1, "timeout": math.inf},
+        {"size": 1, "timeout": math.nan},
+        {"size": 1, "timeout": 10**1000},
+    ],
+)
+def test_rejects_invalid_limit_values(kwargs):
+    with pytest.raises(ValueError):
+        list(batcher([1], **kwargs))
+
+
+
+def test_integer_subclasses_are_accepted_for_count_limits():
+    class BatchLimit(IntEnum):
+        TWO = 2
+        ZERO = 0
+
+    assert list(
+        batcher(range(3), size=BatchLimit.TWO, min_size=BatchLimit.ZERO)
+    ) == [[0, 1], [2]]
+
+
+def test_metadata_source_exception_flushes_buffer_before_propagating():
+    def broken_gen():
+        yield 1
+        yield 2
+        raise RuntimeError("source failed")
+
+    batches = batcher_with_meta(broken_gen(), size=10)
+    result = next(batches)
+    assert result.items == [1, 2]
+    assert result.reason == "final"
+    assert result.count == 2
+    with pytest.raises(RuntimeError, match="source failed"):
+        next(batches)
