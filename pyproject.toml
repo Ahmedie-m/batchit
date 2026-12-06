@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "batchit"
 version = "0.4.0"
-description = "Batch any Python iterator by count and/or elapsed time"
+description = "Batch Python iterators by count, elapsed time, and cumulative weight"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10,<4"
@@ -25,6 +25,8 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Topic :: Software Development :: Libraries :: Python Modules",
     "Topic :: System :: Distributed Computing",
     "Topic :: Database",

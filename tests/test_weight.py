@@ -13,6 +13,7 @@ Primary use cases covered here:
 """
 
 import asyncio
+import math
 
 import pytest
 
@@ -239,3 +240,150 @@ async def test_async_max_weight_requires_weight():
 async def _agen(items):
     for item in items:
         yield item
+
+
+
+# ---------------------------------------------------------------------------
+# callback validation and invocation
+# ---------------------------------------------------------------------------
+
+def test_sync_weight_callback_runs_once_per_item():
+    calls = []
+
+    def weight_for(item):
+        calls.append(item)
+        return item
+
+    assert list(batcher([1, 2, 3], max_weight=10, weight=weight_for)) == [[1, 2, 3]]
+    assert calls == [1, 2, 3]
+
+
+def test_sync_zero_weight_is_valid():
+    assert list(batcher([1, 2], max_weight=1, weight=lambda _: 0)) == [[1, 2]]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [-1, math.inf, -math.inf, math.nan, "2", True, 10**1000],
+)
+def test_sync_weight_must_be_finite_non_negative_number(value):
+    with pytest.raises(ValueError, match="finite non-negative"):
+        list(batcher(["x"], max_weight=10, weight=lambda _: value))
+
+
+@pytest.mark.parametrize(
+    "value",
+    [0, -1, math.inf, -math.inf, math.nan, "10", True, 10**1000],
+)
+def test_max_weight_must_be_finite_positive_number(value):
+    with pytest.raises(ValueError):
+        list(batcher([1], max_weight=value, weight=lambda _: 1))
+
+
+@pytest.mark.asyncio
+async def test_async_weight_callback_runs_once_per_item():
+    calls = []
+
+    async def source():
+        for item in [1, 2, 3]:
+            yield item
+
+    def weight_for(item):
+        calls.append(item)
+        return item
+
+    batches = [
+        batch
+        async for batch in async_batcher(source(), max_weight=10, weight=weight_for)
+    ]
+    assert batches == [[1, 2, 3]]
+    assert calls == [1, 2, 3]
+
+
+@pytest.mark.asyncio
+async def test_async_zero_weight_is_valid():
+    async def source():
+        for item in [1, 2]:
+            yield item
+
+    batches = [
+        batch
+        async for batch in async_batcher(source(), max_weight=1, weight=lambda _: 0)
+    ]
+    assert batches == [[1, 2]]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [-1, math.inf, -math.inf, math.nan, "2", True, 10**1000],
+)
+@pytest.mark.asyncio
+async def test_async_weight_must_be_finite_non_negative_number(value):
+    async def source():
+        yield "x"
+
+    with pytest.raises(ValueError, match="finite non-negative"):
+        [
+            batch
+            async for batch in async_batcher(
+                source(), max_weight=10, weight=lambda _: value
+            )
+        ]
+
+
+
+def test_sync_weight_callback_failure_flushes_existing_items():
+    def weight_for(item):
+        if item == 2:
+            raise RuntimeError("weight calculation failed")
+        return 1
+
+    batches = batcher([1, 2], max_weight=10, weight=weight_for)
+    assert next(batches) == [1]
+    with pytest.raises(RuntimeError, match="weight calculation failed"):
+        next(batches)
+
+
+@pytest.mark.asyncio
+async def test_async_weight_callback_failure_flushes_existing_items():
+    async def source():
+        yield 1
+        yield 2
+
+    def weight_for(item):
+        if item == 2:
+            raise RuntimeError("weight calculation failed")
+        return 1
+
+    batches = async_batcher(source(), max_weight=10, weight=weight_for)
+    assert await anext(batches) == [1]
+    with pytest.raises(RuntimeError, match="weight calculation failed"):
+        await anext(batches)
+
+
+
+def test_sync_invalid_weight_after_buffer_flushes_existing_items():
+    batches = batcher(
+        [1, 2],
+        max_weight=10,
+        weight=lambda item: 1 if item == 1 else math.nan,
+    )
+    assert next(batches) == [1]
+    with pytest.raises(ValueError, match="finite non-negative"):
+        next(batches)
+
+
+@pytest.mark.asyncio
+async def test_async_invalid_weight_after_buffer_flushes_existing_items():
+    async def source():
+        yield 1
+        yield 2
+
+    batches = async_batcher(
+        source(),
+        max_weight=10,
+        weight=lambda item: 1 if item == 1 else math.nan,
+    )
+    assert await anext(batches) == [1]
+    with pytest.raises(ValueError, match="finite non-negative"):
+        await anext(batches)
