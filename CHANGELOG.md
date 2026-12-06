@@ -2,6 +2,12 @@
 
 ## [0.4.1] - 2026-12-06
 
+### Added
+- Automatically release every merge to main by publishing the version declared in pyproject.toml to PyPI and creating a matching GitHub Release.
+- Require every pull request to increment the version beyond the latest published tag and add meaningful notes under a new dated changelog section.
+- Validate Conventional Commit pull request titles and enforce exactly one commit per pull request.
+- Build and validate package distributions on pull requests and pushes to main, with tests across Python 3.10–3.15.
+
 ### Fixed
 - Evaluate each item's weight exactly once and reject negative, non-finite, or non-numeric weight results.
 - Preserve buffered items as a final batch before re-raising synchronous or asynchronous source exceptions.

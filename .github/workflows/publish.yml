@@ -1,34 +1,137 @@
 name: Release & Publish
 
-# Triggered by pushing a version tag: git tag v0.1.0 && git push origin v0.1.0
+# Every push to main is a release candidate. PR checks guarantee that each
+# merged commit has a new version and a dated changelog section.
 on:
   push:
-    tags:
-      - 'v*'
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: main-release-${{ github.sha }}
+  cancel-in-progress: false
 
 jobs:
-  test:
-    name: Run tests
+  prepare:
+    name: Validate release metadata
     runs-on: ubuntu-latest
+    outputs:
+      should_release: ${{ steps.version.outputs.should_release }}
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.15"
+      - id: version
+        name: Validate version and changelog
+        run: |
+          python - <<'PY'
+          import os
+          import re
+          import subprocess
+          import tomllib
+          from pathlib import Path
+
+          def version_tuple(value):
+              if not re.fullmatch(r"\d+\.\d+\.\d+", value):
+                  raise SystemExit(f"Expected a stable X.Y.Z version, got {value!r}")
+              return tuple(map(int, value.split(".")))
+
+          version = tomllib.loads(
+              Path("pyproject.toml").read_text(encoding="utf-8")
+          )["project"]["version"]
+          candidate = version_tuple(version)
+          tag = f"v{version}"
+
+          tags = []
+          for item in subprocess.check_output(
+              ["git", "tag", "--list", "v[0-9]*"], text=True
+          ).splitlines():
+              match = re.fullmatch(r"v(\d+\.\d+\.\d+)", item)
+              if match:
+                  tags.append(version_tuple(match.group(1)))
+
+          if tag in subprocess.check_output(
+              ["git", "tag", "--list", tag], text=True
+          ).splitlines():
+              tag_sha = subprocess.check_output(
+                  ["git", "rev-list", "-n", "1", tag], text=True
+              ).strip()
+              if tag_sha != os.environ["GITHUB_SHA"]:
+                  raise SystemExit(
+                      f"{tag} already points to {tag_sha}, not this main commit. "
+                      "Every new main commit must increment the package version."
+                  )
+              print(f"{tag} already points to this commit; this commit has already been released.")
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                  output.write(f"version={version}\nshould_release=false\n")
+              raise SystemExit(0)
+
+          latest = max(tags, default=(0, 0, 0))
+          if candidate <= latest:
+              raise SystemExit(
+                  f"main contains version {version}, which is not newer than the "
+                  f"latest release {'.'.join(map(str, latest))}."
+              )
+
+          changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          heading = re.compile(
+              rf"^## \[{re.escape(version)}\] - \d{{4}}-\d{{2}}-\d{{2}}$",
+              re.MULTILINE,
+          )
+          match = heading.search(changelog)
+          if not match:
+              raise SystemExit(
+                  f"CHANGELOG.md must contain a dated release section for {version}."
+              )
+
+          next_heading = re.search(r"^## \[", changelog[match.end():], re.MULTILINE)
+          end = match.end() + next_heading.start() if next_heading else len(changelog)
+          section = changelog[match.end():end]
+          if not re.search(r"^\s*[-*]\s+\S", section, re.MULTILINE):
+              raise SystemExit(f"The {version} changelog section has no release notes.")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"version={version}\nshould_release=true\n")
+          print(f"Ready to publish batchit {version}.")
+          PY
+
+  test:
+    name: Tests (Python ${{ matrix.python-version }})
+    needs: prepare
+    if: needs.prepare.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14", "3.15"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.15"
+          python-version: ${{ matrix.python-version }}
+      - run: python -m pip install --upgrade pip
       - run: pip install -e ".[dev]"
       - run: pytest
 
   build:
-    name: Build distribution
-    needs: test
+    name: Build and validate distributions
+    needs: [prepare, test]
+    if: needs.prepare.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.15"
-      - run: pip install build
+      - run: python -m pip install --upgrade pip build twine
       - run: python -m build
+      - run: python -m twine check dist/*
       - uses: actions/upload-artifact@v4
         with:
           name: dist
@@ -36,10 +139,12 @@ jobs:
 
   publish:
     name: Publish to PyPI
-    needs: build
+    needs: [prepare, build]
+    if: needs.prepare.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
+      contents: read
       id-token: write
     steps:
       - uses: actions/download-artifact@v4
@@ -48,10 +153,13 @@ jobs:
           path: dist/
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip-existing: true
 
   release:
     name: Create GitHub release
-    needs: build
+    needs: [prepare, build, publish]
+    if: needs.prepare.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -60,8 +168,11 @@ jobs:
         with:
           name: dist
           path: dist/
-      - name: Create release
+      - name: Create GitHub release and version tag
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: v${{ needs.prepare.outputs.version }}
+          target_commitish: ${{ github.sha }}
+          name: batchit v${{ needs.prepare.outputs.version }}
           files: dist/*
           generate_release_notes: true
