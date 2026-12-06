@@ -5,11 +5,224 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
+  release-policy:
+    name: Changelog and version policy
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+      - name: Require a new version and dated changelog entry for every PR
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          python - <<'PY'
+          import os
+          import re
+          import subprocess
+          import tomllib
+          from pathlib import Path
+
+          def version_tuple(value):
+              if not re.fullmatch(r"\d+\.\d+\.\d+", value):
+                  raise SystemExit(f"Expected a stable X.Y.Z package version, got {value!r}")
+              return tuple(map(int, value.split(".")))
+
+          versions = []
+          for tag in subprocess.check_output(
+              ["git", "tag", "--list", "v[0-9]*"],
+              text=True,
+          ).splitlines():
+              match = re.fullmatch(r"v(\d+\.\d+\.\d+)", tag)
+              if match:
+                  versions.append(version_tuple(match.group(1)))
+
+          latest_released = max(versions, default=(0, 0, 0))
+          metadata = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+          version = metadata["project"]["version"]
+          candidate = version_tuple(version)
+          base = os.environ["BASE_SHA"]
+          base_metadata = tomllib.loads(subprocess.check_output(
+              ["git", "show", f"{base}:pyproject.toml"], text=True
+          ))
+          base_version = base_metadata["project"]["version"]
+          base_version_tuple = version_tuple(base_version)
+
+          # Once automatic main releases are enabled, do not allow another PR
+          # to merge until the current main commit has a matching release tag.
+          base_publish_workflow = subprocess.check_output(
+              ["git", "show", f"{base}:.github/workflows/publish.yml"], text=True
+          )
+          automatic_main_releases = bool(re.search(
+              r"(?m)^\s*branches:\s*\[main\]\s*$",
+              base_publish_workflow,
+          ))
+          if automatic_main_releases:
+              base_tag = f"v{base_version}"
+              if base_tag not in subprocess.check_output(
+                  ["git", "tag", "--list", base_tag], text=True
+              ).splitlines():
+                  raise SystemExit(
+                      f"main version {base_version} has not been released yet. "
+                      "Wait for the main release workflow to finish before merging another PR."
+                  )
+              base_tag_sha = subprocess.check_output(
+                  ["git", "rev-list", "-n", "1", base_tag], text=True
+              ).strip()
+              if base_tag_sha != base:
+                  raise SystemExit(
+                      f"Release tag {base_tag} does not point to the current main commit. "
+                      "Resolve the outstanding release before merging another PR."
+                  )
+          elif candidate != base_version_tuple:
+              raise SystemExit(
+                  f"The initial automatic-release PR must release the already-prepared "
+                  f"main version {base_version}; found {version}."
+              )
+
+          if candidate <= latest_released:
+              latest = ".".join(map(str, latest_released))
+              raise SystemExit(
+                  f"Every merged PR produces a release. Bump project.version above "
+                  f"the latest published version ({latest}); found {version}."
+              )
+
+          title_match = re.match(
+              r"^(build|chore|ci|docs|feat|fix|perf|refactor|revert|security|style|test)(?:\([^)]*\))?(!)?:",
+              os.environ["PR_TITLE"],
+          )
+          if not title_match:
+              raise SystemExit("PR title must use Conventional Commits.")
+          change_type, breaking = title_match.groups()
+          if breaking:
+              valid_bump = candidate[0] > latest_released[0]
+              expectation = "a major version increase for a breaking change"
+          elif change_type == "feat":
+              valid_bump = (
+                  candidate[0] > latest_released[0]
+                  or candidate[:2] > latest_released[:2]
+              )
+              expectation = "at least a minor version increase for a feature"
+          else:
+              valid_bump = (
+                  candidate[:2] == latest_released[:2]
+                  and candidate[2] > latest_released[2]
+              )
+              expectation = "a patch version increase for this change type"
+
+          if not valid_bump:
+              latest = ".".join(map(str, latest_released))
+              raise SystemExit(
+                  f"PR title '{os.environ['PR_TITLE']}' requires {expectation} "
+                  f"from {latest}; found {version}."
+              )
+
+          head = os.environ["HEAD_SHA"]
+          patch = subprocess.check_output(
+              ["git", "diff", "--unified=0", f"{base}...{head}", "--", "CHANGELOG.md"],
+              text=True,
+          )
+          added_lines = {
+              line[1:].strip()
+              for line in patch.splitlines()
+              if line.startswith("+") and not line.startswith("+++")
+          }
+
+          heading_pattern = re.compile(
+              rf"^## \[{re.escape(version)}\] - \d{{4}}-\d{{2}}-\d{{2}}$"
+          )
+          changelog_lines = Path("CHANGELOG.md").read_text(encoding="utf-8").splitlines()
+          headings = [
+              index for index, line in enumerate(changelog_lines)
+              if line.startswith("## [")
+          ]
+          if not headings or not heading_pattern.fullmatch(changelog_lines[headings[0]]):
+              raise SystemExit(
+                  f"The top CHANGELOG.md section must be '## [{version}] - YYYY-MM-DD'."
+              )
+
+          heading = changelog_lines[headings[0]].strip()
+          if heading not in added_lines and version != base_version:
+              raise SystemExit(
+                  f"Add a new dated CHANGELOG.md section for version {version} in this PR."
+              )
+
+          section_end = headings[1] if len(headings) > 1 else len(changelog_lines)
+          section = changelog_lines[headings[0] + 1:section_end]
+          bullets = {
+              match.group(1).strip()
+              for line in section
+              if (match := re.match(r"^\s*[-*]\s+(.+?)\s*$", line))
+          }
+          added_bullets = {
+              match.group(1).strip()
+              for line in added_lines
+              if (match := re.match(r"^[-*]\s+(.+?)\s*$", line))
+          }
+          new_entries = [item for item in bullets & added_bullets if len(item) >= 12]
+          if not new_entries:
+              raise SystemExit(
+                  f"Add at least one meaningful new bullet under the {version} changelog section."
+              )
+
+          print(f"Release policy satisfied: version {version} is newer than the latest release.")
+          for entry in new_entries:
+              print(f"  release note: {entry}")
+          PY
+
+  pr-policy:
+    name: PR title and commit policy
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate Conventional Commit title and one-commit PR
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_COMMITS: ${{ github.event.pull_request.commits }}
+        run: |
+          python - <<'PY'
+          import os
+          import re
+
+          title = os.environ["PR_TITLE"]
+          commits = int(os.environ["PR_COMMITS"])
+          pattern = (
+              r"^(build|chore|ci|docs|feat|fix|perf|refactor|revert|"
+              r"security|style|test)(\([a-z0-9][a-z0-9._/-]*\))?(!)?: .+\S$"
+          )
+
+          if not re.fullmatch(pattern, title):
+              raise SystemExit(
+                  "PR title must follow Conventional Commits, for example "
+                  "'fix(async): close producer tasks on early exit'."
+              )
+          if commits != 1:
+              raise SystemExit(
+                  f"This repository requires exactly one commit per PR; found {commits}."
+              )
+
+          print(f"PR title is valid and the PR contains exactly {commits} commit.")
+          PY
+
   test:
+    name: Tests (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         python-version: ["3.10", "3.11", "3.12", "3.13", "3.14", "3.15"]
     steps:
@@ -17,5 +230,46 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+      - run: python -m pip install --upgrade pip
       - run: pip install -e ".[dev]"
       - run: pytest
+
+  package:
+    name: Build and validate distributions
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.15"
+      - run: python -m pip install --upgrade pip build twine
+      - run: python -m compileall -q src
+      - run: python -m build
+      - run: python -m twine check dist/*
+
+  required:
+    name: Required checks
+    if: always()
+    needs: [release-policy, pr-policy, test, package]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fail if any applicable check failed
+        env:
+          NEEDS_JSON: ${{ toJson(needs) }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+
+          needs = json.loads(os.environ["NEEDS_JSON"])
+          failed = {
+              name: result["result"]
+              for name, result in needs.items()
+              if result["result"] not in {"success", "skipped"}
+          }
+          if failed:
+              details = ", ".join(f"{name}={status}" for name, status in failed.items())
+              raise SystemExit(f"Required checks failed: {details}")
+
+          print("All applicable CI and pull request policy checks passed.")
+          PY
