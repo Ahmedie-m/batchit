@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "batchit"
-version = "0.4.0"
+version = "0.4.1"
 description = "Batch Python iterators by count, elapsed time, and cumulative weight"
 readme = "README.md"
 license = { text = "MIT" }

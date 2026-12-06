@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.4.1] - Unreleased
+## [0.4.1] - 2026-12-06
 
 ### Fixed
 - Evaluate each item's weight exactly once and reject negative, non-finite, or non-numeric weight results.
