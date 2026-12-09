@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.4.2] - 2026-12-09
+
+### Changed
+- Restructure the README around a concise description, installation, a four-mode quick start, API selection, a corrected library comparison, and precise timeout semantics.
+- Refresh the AI-assistant reference in llms.txt so its API signatures and failure behavior match the current implementation.
+- Improve PyPI project metadata with clearer search terms, project links, and SPDX license metadata.
+
+### Fixed
+- Keep the package's public __version__ value aligned with the release version.
+- Read __version__ from the installed distribution so pyproject.toml is the single source of the version, with a test and a release-pipeline check that the built sdist, wheel metadata, and installed package all carry the release version before publishing.
+- Correct the README comparison: more_itertools.constrained_batches supports weight limits, and drain_queue timeouts are measured from the first item in a batch.
+
 ## [0.4.1] - 2026-12-06
 
 ### Added

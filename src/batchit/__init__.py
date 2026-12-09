@@ -21,6 +21,9 @@ Quick start::
         await sink.write(batch)
 """
 
+from importlib.metadata import PackageNotFoundError as _PackageNotFoundError
+from importlib.metadata import version as _distribution_version
+
 from batchit._async import async_batcher, async_batcher_with_meta
 from batchit._queue import STOP, drain_queue
 from batchit._sync import (
@@ -46,4 +49,9 @@ __all__ = [
     "batch_by_size",
     "batch_by_timeout",
 ]
-__version__ = "0.4.0"
+# pyproject.toml is the single source of truth for the version; read it from
+# the installed distribution so the two can never drift.
+try:
+    __version__ = _distribution_version("batchit")
+except _PackageNotFoundError:  # running from an uninstalled source tree
+    __version__ = "0+unknown"
