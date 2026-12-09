@@ -4,21 +4,21 @@ build-backend = "hatchling.build"
 
 [project]
 name = "batchit"
-version = "0.4.1"
-description = "Batch Python iterators by count, elapsed time, and cumulative weight"
+version = "0.4.2"
+description = "Batch Python iterators, async streams, and asyncio queues by count, time, or weight"
 readme = "README.md"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.10,<4"
 authors = [
     { name = "Ahmedie-m", email = "61509242+Ahmedie-m@users.noreply.github.com" }
 ]
-keywords = ["batch", "iterator", "streaming", "kafka", "async", "timeout", "chunking", "pipeline", "generator", "iterable", "rate-limiting", "data-pipeline"]
+keywords = ["batching", "python-iterators", "async-iterators", "asyncio", "stream-processing", "weighted-batching", "kafka", "queue-draining", "backpressure", "llm", "token-budgets", "data-pipelines"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "Intended Audience :: Information Technology",
     "Intended Audience :: Science/Research",
-    "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
@@ -38,6 +38,8 @@ classifiers = [
 [project.urls]
 Homepage = "https://github.com/Ahmedie-m/batchit"
 Repository = "https://github.com/Ahmedie-m/batchit"
+Issues = "https://github.com/Ahmedie-m/batchit/issues"
+Changelog = "https://github.com/Ahmedie-m/batchit/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 dev = ["pytest>=7", "pytest-asyncio>=0.23"]
